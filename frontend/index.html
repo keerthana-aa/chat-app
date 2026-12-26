@@ -1,0 +1,170 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Chat</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f6f5;--panel:#fff;--ink:#132a2a;--line:#cfdcd9;--teal:#0b6b63;--err:#a4262c}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1c1c;--panel:#172929;--ink:#e6f1ef;--line:#2d4542;--teal:#3aa89c;--err:#ff8f8f}}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;flex-direction:column;font:16px/1.5 "Segoe UI",sans-serif;background:var(--bg);color:var(--ink)}
+header,form{display:flex;gap:8px;padding:12px;background:var(--panel)}
+header{border-bottom:1px solid var(--line)}
+main{flex:1;display:flex;min-height:0}
+nav{width:220px;overflow:auto;padding:8px;border-right:1px solid var(--line)}
+section{flex:1;display:flex;flex-direction:column;min-width:0}
+#messages{flex:1;overflow:auto;padding:16px}
+.msg{max-width:75%;width:fit-content;margin:0 0 10px;padding:10px 14px;border-radius:12px;background:var(--panel);white-space:pre-wrap;overflow-wrap:anywhere}
+.user{margin-left:auto;background:var(--teal);color:#fff}
+input,button{font:inherit;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:inherit}
+input{flex:1;min-width:0}
+button{cursor:pointer}
+nav button{width:100%;margin-bottom:6px;text-align:left}
+nav button.active{border-color:var(--teal);border-width:2px}
+#status{margin:0;padding:4px 16px;min-height:32px}
+#status.error{color:var(--err);font-weight:600}
+@media (max-width:600px){nav{width:120px}}
+</style>
+</head>
+<body>
+<header>
+  <input id="key" type="password" placeholder="Settings: paste your API key" aria-label="API key">
+  <button id="connect">Connect</button>
+</header>
+<main>
+  <nav>
+    <button id="new">+ New chat</button>
+    <div id="sessions"></div>
+  </nav>
+  <section>
+    <div id="messages"></div>
+    <p id="status" role="status">Enter your API key and click Connect.</p>
+    <form id="form">
+      <input id="text" placeholder="Type a message" aria-label="Message" autocomplete="off">
+      <button id="send">Send</button>
+      <button id="stop" type="button" hidden>Stop generating</button>
+    </form>
+  </section>
+</main>
+<script>
+const API = "http://127.0.0.1:8000";
+const $ = id => document.getElementById(id);
+let current = null, controller = null;
+
+function status(text, isError = false) {
+  $("status").textContent = text;
+  $("status").className = isError ? "error" : "";
+}
+
+async function call(path, options = {}) {
+  let res;
+  try {
+    res = await fetch(API + path, {
+      ...options,
+      headers: { "x-api-key": $("key").value, "Content-Type": "application/json" }
+    });
+  } catch (e) {
+    if (e.name === "AbortError") throw e;
+    throw new Error("Cannot reach the server. Is it running?");
+  }
+  if (res.ok) return res;
+  if (res.status === 401) throw new Error("Invalid API key.");
+  if (res.status === 429) {
+    const minutes = Math.ceil((res.headers.get("Retry-After") || 3600) / 60);
+throw new Error("Rate limit reached. Try again in " + minutes + " minutes.");
+  }
+throw new Error("Something went wrong (" + res.status + ").");
+}
+
+function addMessage(role, content) {
+  const div = document.createElement("div");
+  div.className = "msg " + role;
+  div.textContent = content;
+  $("messages").append(div);
+  $("messages").scrollTop = $("messages").scrollHeight;
+  return div;
+}
+
+async function loadSessions() {
+  const list = await (await call("/sessions")).json();
+  $("sessions").replaceChildren(...list.map(s => {
+    const b = document.createElement("button");
+    b.textContent = new Date(s.created_at).toLocaleString() + " · " + s.session_id.slice(0, 4);
+    b.className = s.session_id === current ? "active" : "";
+    b.onclick = () => run(() => openSession(s.session_id));
+    return b;
+  }));
+}
+
+async function openSession(id) {
+  status("Loading messages…");
+const data = await (await call("/sessions/" + id + "/messages")).json();
+  current = id;
+  $("messages").replaceChildren();
+  data.messages.forEach(m => addMessage(m.role, m.content));
+  await loadSessions();
+  status("");
+}
+
+async function newSession() {
+  const data = await (await call("/sessions", { method: "POST" })).json();
+  await openSession(data.session_id);
+}
+
+async function send() {
+  const message = $("text").value.trim();
+  if (!message) return;
+  if (!current) await newSession();
+  controller = new AbortController();
+  $("send").hidden = true;
+  $("stop").hidden = false;
+  status("Waiting for the answer…");
+  let bubble;
+  try {
+const res = await call("/sessions/" + current + "/chat", {
+      method: "POST",
+      body: JSON.stringify({ message }),
+      signal: controller.signal
+    });
+    $("text").value = "";
+    addMessage("user", message);
+    bubble = addMessage("assistant", "");
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bubble.textContent += decoder.decode(value, { stream: true });
+      $("messages").scrollTop = $("messages").scrollHeight;
+    }
+    if (bubble.textContent.startsWith("Sorry, the AI service")) {
+      status("The AI service is busy. Please try again.", true);
+    } else status("");
+  } catch (e) {
+    if (e.name === "AbortError") status("Stopped.");
+    else throw e;
+  } finally {
+    $("send").hidden = false;
+    $("stop").hidden = true;
+    controller = null;
+  }
+}
+
+async function run(action) {
+  if (controller) return status("Wait for the answer, or click Stop generating.");
+  try { await action(); }
+  catch (e) { status(e.message, true); }
+}
+
+$("connect").onclick = () => run(async () => {
+  status("Connecting…");
+  await loadSessions();
+  status("Connected. Pick a chat or start a new one.");
+});
+$("new").onclick = () => run(newSession);
+$("stop").onclick = () => controller.abort();
+$("form").onsubmit = e => { e.preventDefault(); run(send); };
+</script>
+</body>
+</html>
