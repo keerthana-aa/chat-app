@@ -128,3 +128,19 @@ def home(auth=Depends(verify_api_key)):
 
 from app.chat import router 
 app.include_router(router)
+
+from fastapi.middleware.cors import CORSMiddleware
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://127.0.0.1:5500", "http://localhost:5500"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["Retry-After"],
+)
+
+
+@app.get("/sessions")
+def list_sessions(db: Session = Depends(get_db), auth=Depends(verify_api_key)):
+    rows = db.query(ChatSession).order_by(ChatSession.created_at.desc()).all()
+    return [{"session_id": s.id, "created_at": s.created_at} for s in rows]
