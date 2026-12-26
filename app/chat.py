@@ -33,12 +33,27 @@ class RateLog(Base):
 RateLog.__table__.create(bind=engine, checkfirst=True)
 
 
+class UsageLog(Base):
+    __tablename__ = "usage_log"
+    id = Column(Integer, primary_key=True)
+    key_hash = Column(String, index=True, nullable=False)
+    input_tokens = Column(Integer, nullable=False)
+    output_tokens = Column(Integer, nullable=False)
+
+
+UsageLog.__table__.create(bind=engine, checkfirst=True)
+
+
+def hash_key(api_key: str):
+    return hashlib.sha256(api_key.encode()).hexdigest()
+
+
 class ChatRequest(BaseModel):
     message: str
 
 
 def check_rate_limit(db: Session, api_key: str):
-    key_hash = hashlib.sha256(api_key.encode()).hexdigest()
+    key_hash = hash_key(api_key)
     now = datetime.now(timezone.utc)
     recent = db.query(RateLog).filter(
         RateLog.key_hash == key_hash,
@@ -115,6 +130,11 @@ def chat(
 
         with SessionLocal() as save_db:
             if usage:
+                save_db.add(UsageLog(
+                    key_hash=hash_key(x_api_key),
+                    input_tokens=usage.prompt_tokens,
+                    output_tokens=usage.completion_tokens,
+                ))
                 save_db.query(Message).filter(Message.id == user_id).update(
                     {"tokens": usage.prompt_tokens}
                 )
@@ -138,6 +158,22 @@ def session_usage(session_id: str, db: Session = Depends(get_db)):
     output_tokens = sum(m.tokens or 0 for m in messages if m.role == "assistant")
     cost = input_tokens * INPUT_PRICE + output_tokens * OUTPUT_PRICE
     return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost_usd": round(cost, 6),
+    }
+
+
+@router.get("/usage")
+def key_usage(x_api_key: str = Header(...), db: Session = Depends(get_db)):
+    rows = db.query(UsageLog).filter(
+        UsageLog.key_hash == hash_key(x_api_key)
+    ).all()
+    input_tokens = sum(r.input_tokens for r in rows)
+    output_tokens = sum(r.output_tokens for r in rows)
+    cost = input_tokens * INPUT_PRICE + output_tokens * OUTPUT_PRICE
+    return {
+        "requests": len(rows),
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "cost_usd": round(cost, 6),
